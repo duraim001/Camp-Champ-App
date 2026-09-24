@@ -42,7 +42,28 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
       setState(() {
         _teacher = profile;
       });
+      if (profile.designation.toLowerCase().contains('hod') ||
+          profile.designation.toLowerCase().contains('head of') ||
+          profile.name.toLowerCase().contains('(hod)')) {
+        SessionManager().setHod(true);
+      }
     }
+  }
+
+  bool get _isHodUser {
+    if (SessionManager().canAccessAdminRoutes() || SessionManager().isHod) {
+      return true;
+    }
+    final desig = _currentTeacher.designation.toLowerCase();
+    final name = _currentTeacher.name.toLowerCase();
+    final id = _currentTeacher.id.toLowerCase();
+    final email = _currentTeacher.email.toLowerCase();
+    return desig.contains('hod') ||
+        desig.contains('head of') ||
+        name.contains('(hod)') ||
+        id.contains('hod') ||
+        email.contains('hod') ||
+        email.contains('santhipriya');
   }
 
   TeacherModel get _currentTeacher => _teacher ?? const TeacherModel(
@@ -119,8 +140,11 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
           child: const TeacherGrievanceScreen(),
         );
       case 6:
+        if (!_isHodUser) {
+          return _buildDashboardHome();
+        }
         return _buildHeaderWrapper(
-          title: 'Department Faculty Requests',
+          title: 'Teacher Account Requests',
           subtitle: '${_currentTeacher.department} Faculty Approvals',
           child: FacultyRequestsScreen(departmentFilter: _currentTeacher.department),
         );
@@ -312,7 +336,8 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
                 _buildDrawerTile(3, 'Library', Icons.menu_book_rounded),
                 _buildDrawerTile(4, 'Exams', Icons.assignment_turned_in_rounded),
                 _buildDrawerTile(5, 'Student Grievance', Icons.report_problem_rounded),
-                _buildDrawerTile(6, 'Faculty Requests (HOD)', Icons.group_add_rounded),
+                if (_isHodUser)
+                  _buildDrawerTile(6, 'Teacher Account Requests', Icons.group_add_rounded),
                 _buildDrawerTile(7, 'Settings', Icons.settings_rounded),
               ],
             ),
@@ -555,6 +580,32 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    // HOD EXCLUSIVE: TEACHER ACCOUNT REQUESTS CARD
+                    if (_isHodUser) ...[
+                      const Text(
+                        'DEPARTMENT ADMINISTRATION (HOD)',
+                        style: TextStyle(
+                          color: AppColors.primaryPurple,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 1.0,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      _buildFeatureCard(
+                        title: 'Teacher Account Requests',
+                        subtitle: 'Review & Verify Faculty Applications',
+                        icon: Icons.how_to_reg_rounded,
+                        color: AppColors.gold,
+                        onTap: () {
+                          setState(() {
+                            _currentIndex = 6;
+                          });
+                        },
+                      ),
+                      const SizedBox(height: 18),
+                    ],
+
                     // 2. NEXT CLASS REMINDER
                     const Text(
                       'NEXT CLASS',

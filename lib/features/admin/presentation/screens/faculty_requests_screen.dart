@@ -3,7 +3,13 @@ import '../../../../core/constants/app_colors.dart';
 import '../../../../models/faculty_account_request.dart';
 import '../../../../services/faculty_request_service.dart';
 import '../../../../services/session_manager.dart';
+import '../../../authentication/presentation/screens/access_denied_screen.dart';
 
+/// FacultyRequestsScreen — used exclusively by the HOD via the Teacher Portal.
+///
+/// When opened from the Teacher Dashboard, [departmentFilter] is the HOD's
+/// own department. The screen only shows requests matching that department,
+/// so one HOD cannot see or approve another department's requests.
 class FacultyRequestsScreen extends StatefulWidget {
   final String? departmentFilter;
   const FacultyRequestsScreen({super.key, this.departmentFilter});
@@ -12,7 +18,8 @@ class FacultyRequestsScreen extends StatefulWidget {
   State<FacultyRequestsScreen> createState() => _FacultyRequestsScreenState();
 }
 
-class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with SingleTickerProviderStateMixin {
+class _FacultyRequestsScreenState extends State<FacultyRequestsScreen>
+    with SingleTickerProviderStateMixin {
   late TabController _tabController;
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _rejectionReasonController = TextEditingController();
@@ -20,6 +27,11 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
   List<FacultyAccountRequestModel> _allRequests = [];
   bool _isLoading = true;
   String _searchQuery = '';
+
+  /// Returns true when this screen is opened with a department filter
+  /// (i.e., opened by the HOD from the Teacher Portal).
+  bool get _isHodView =>
+      widget.departmentFilter != null && widget.departmentFilter!.isNotEmpty;
 
   @override
   void initState() {
@@ -38,7 +50,20 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
 
   Future<void> _loadRequests() async {
     setState(() => _isLoading = true);
-    final requests = await FacultyRequestService().fetchRequests(statusFilter: 'ALL');
+
+    List<FacultyAccountRequestModel> requests;
+
+    if (_isHodView) {
+      // HOD view: fetch only requests for this department
+      requests = await FacultyRequestService().fetchRequestsForDepartment(
+        widget.departmentFilter!,
+        statusFilter: 'ALL',
+      );
+    } else {
+      // Full view (currently unused — Admin no longer has this screen)
+      requests = await FacultyRequestService().fetchRequests(statusFilter: 'ALL');
+    }
+
     if (!mounted) return;
     setState(() {
       _allRequests = requests;
@@ -48,35 +73,35 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
 
   List<FacultyAccountRequestModel> _filteredRequests(String statusFilter) {
     return _allRequests.where((req) {
-      final matchesStatus = (statusFilter == 'ALL') || (req.status.toUpperCase() == statusFilter.toUpperCase());
+      final matchesStatus =
+          (statusFilter == 'ALL') || (req.status.toUpperCase() == statusFilter.toUpperCase());
       final matchesSearch = _searchQuery.isEmpty ||
           req.fullName.toLowerCase().contains(_searchQuery.toLowerCase()) ||
           req.employeeId.toLowerCase().contains(_searchQuery.toLowerCase()) ||
           req.department.toLowerCase().contains(_searchQuery.toLowerCase());
 
-      final filterDept = widget.departmentFilter?.toLowerCase().replaceAll('&', 'and').trim();
-      bool matchesDept = true;
-      if (filterDept != null && filterDept.isNotEmpty) {
-        final reqDept = req.department.toLowerCase().replaceAll('&', 'and').trim();
-        matchesDept = reqDept.contains(filterDept) || filterDept.contains(reqDept) || (filterDept.contains('ai') && reqDept.contains('ai'));
-      }
-      return matchesStatus && matchesSearch && matchesDept;
+      return matchesStatus && matchesSearch;
     }).toList();
   }
 
   Future<void> _handleApprove(FacultyAccountRequestModel request) async {
-    final adminId = SessionManager().currentUserId ?? 'ADMIN';
+    // Use the logged-in HOD's session ID as the reviewer identity
+    final hodId = SessionManager().currentUserId ?? SessionManager().userName ?? 'HOD';
+
     final result = await FacultyRequestService().approveRequest(
       requestId: request.id,
-      adminId: adminId,
+      adminId: hodId,
     );
 
     if (!mounted) return;
 
     if (result['success'] == true) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Faculty account approved successfully.'),
+        SnackBar(
+          content: Text(
+            result['message'] ??
+                '${request.fullName}\'s faculty account approved. They can now log in.',
+          ),
           backgroundColor: Colors.green,
           behavior: SnackBarBehavior.floating,
         ),
@@ -85,7 +110,7 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(result['error'] ?? 'Approval failed'),
+          content: Text(result['error'] ?? 'Approval failed. Please try again.'),
           backgroundColor: Colors.redAccent,
           behavior: SnackBarBehavior.floating,
         ),
@@ -99,14 +124,26 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text('Reject Faculty Request', style: TextStyle(color: AppColors.primaryPurple, fontWeight: FontWeight.bold)),
+        title: const Text(
+          'Reject Faculty Request',
+          style: TextStyle(color: AppColors.primaryPurple, fontWeight: FontWeight.bold),
+        ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Are you sure you want to reject the request for ${request.fullName} (${request.employeeId})?'),
+            Text(
+              'Are you sure you want to reject the request for '
+              '${request.fullName} (${request.employeeId})?',
+            ),
             const SizedBox(height: 14),
-            const Text('Reason for rejection (optional):', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.secondaryText)),
+            const Text(
+              'Reason for rejection (optional):',
+              style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: AppColors.secondaryText),
+            ),
             const SizedBox(height: 6),
             TextField(
               controller: _rejectionReasonController,
@@ -123,7 +160,8 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: AppColors.secondaryText)),
+            child: const Text('Cancel',
+                style: TextStyle(color: AppColors.secondaryText)),
           ),
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
@@ -139,10 +177,10 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
 
     if (confirm != true || !mounted) return;
 
-    final adminId = SessionManager().currentUserId ?? 'ADMIN';
+    final hodId = SessionManager().currentUserId ?? SessionManager().userName ?? 'HOD';
     final result = await FacultyRequestService().rejectRequest(
       requestId: request.id,
-      adminId: adminId,
+      adminId: hodId,
       reason: _rejectionReasonController.text,
     );
 
@@ -162,10 +200,16 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
 
   @override
   Widget build(BuildContext context) {
+    if (SessionManager().isLoggedIn && !SessionManager().canAccessFacultyRequests()) {
+      return const AccessDeniedScreen();
+    }
+
     return Scaffold(
       backgroundColor: AppColors.lightBackground,
       appBar: AppBar(
-        title: const Text('Faculty Account Requests'),
+        title: Text(
+          _isHodView ? 'Faculty Account Requests' : 'Faculty Account Requests',
+        ),
         backgroundColor: AppColors.primaryPurple,
         iconTheme: const IconThemeData(color: AppColors.gold),
         elevation: 0,
@@ -184,7 +228,69 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
       ),
       body: Column(
         children: [
-          // Search Field Bar
+          // HOD context banner — shown when department filter is active
+          if (_isHodView)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.primaryPurple.withValues(alpha: 0.08),
+                border: Border(
+                  bottom: BorderSide(
+                    color: AppColors.primaryPurple.withValues(alpha: 0.2),
+                  ),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.verified_user_rounded,
+                      color: AppColors.primaryPurple, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'HOD APPROVAL — Department Requests',
+                          style: TextStyle(
+                            color: AppColors.primaryPurple,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: 0.8,
+                          ),
+                        ),
+                        Text(
+                          widget.departmentFilter!,
+                          style: const TextStyle(
+                            color: AppColors.darkText,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: AppColors.gold.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Text(
+                      'Your Dept Only',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.primaryPurple,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+          // Search Field
           Padding(
             padding: const EdgeInsets.all(16.0),
             child: TextField(
@@ -204,10 +310,12 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
                     : null,
                 filled: true,
                 fillColor: AppColors.white,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
-                  borderSide: BorderSide(color: AppColors.primaryPurple.withValues(alpha: 0.2)),
+                  borderSide:
+                      BorderSide(color: AppColors.primaryPurple.withValues(alpha: 0.2)),
                 ),
               ),
             ),
@@ -216,7 +324,8 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
           // Tab Bar Views
           Expanded(
             child: _isLoading
-                ? const Center(child: CircularProgressIndicator(color: AppColors.primaryPurple))
+                ? const Center(
+                    child: CircularProgressIndicator(color: AppColors.primaryPurple))
                 : TabBarView(
                     controller: _tabController,
                     children: [
@@ -238,12 +347,32 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.inbox_outlined, size: 56, color: AppColors.secondaryText.withValues(alpha: 0.5)),
-            const SizedBox(height: 12),
-            const Text(
-              'No faculty requests found',
-              style: TextStyle(color: AppColors.secondaryText, fontSize: 14, fontWeight: FontWeight.w600),
+            Icon(
+              _isHodView ? Icons.group_add_outlined : Icons.inbox_outlined,
+              size: 56,
+              color: AppColors.secondaryText.withValues(alpha: 0.5),
             ),
+            const SizedBox(height: 12),
+            Text(
+              _isHodView
+                  ? 'No faculty requests for your department'
+                  : 'No faculty requests found',
+              style: const TextStyle(
+                  color: AppColors.secondaryText,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600),
+            ),
+            if (_isHodView) ...[
+              const SizedBox(height: 6),
+              Text(
+                'Requests from ${widget.departmentFilter} will appear here',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: AppColors.secondaryText.withValues(alpha: 0.7),
+                  fontSize: 12,
+                ),
+              ),
+            ],
           ],
         ),
       );
@@ -302,7 +431,8 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
                   ),
                 ),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(
                     color: statusColor.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(20),
@@ -331,7 +461,10 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
             // Designation & Department
             Text(
               '${request.designation} • ${request.department}',
-              style: const TextStyle(color: AppColors.darkText, fontSize: 13, fontWeight: FontWeight.w600),
+              style: const TextStyle(
+                  color: AppColors.darkText,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 10),
             const Divider(height: 1),
@@ -348,42 +481,91 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
             const SizedBox(height: 4),
             _buildDetailRow(Icons.phone_outlined, 'Phone', request.phone),
             const SizedBox(height: 4),
-            _buildDetailRow(Icons.calendar_today_outlined, 'Requested On', '${request.requestedAt.day}/${request.requestedAt.month}/${request.requestedAt.year}'),
+            _buildDetailRow(
+              Icons.calendar_today_outlined,
+              'Requested On',
+              '${request.requestedAt.day}/${request.requestedAt.month}/${request.requestedAt.year}',
+            ),
 
             if (request.rejectionReason != null && request.rejectionReason!.isNotEmpty) ...[
               const SizedBox(height: 6),
-              _buildDetailRow(Icons.info_outline, 'Rejection Reason', request.rejectionReason!),
+              _buildDetailRow(
+                  Icons.info_outline, 'Rejection Reason', request.rejectionReason!),
             ],
 
-            // Approve / Reject Action Buttons for PENDING Requests
+            if (request.reviewedBy != null && request.status.toUpperCase() == 'APPROVED') ...[
+              const SizedBox(height: 6),
+              _buildDetailRow(Icons.how_to_reg_outlined, 'Approved By', request.reviewedBy!),
+            ],
+
+            // APPROVE / REJECT buttons — only for PENDING requests
             if (isPending) ...[
               const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () => _handleReject(request),
-                      icon: const Icon(Icons.close_rounded, size: 18, color: Colors.redAccent),
-                      label: const Text('REJECT', style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: Colors.redAccent),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                      ),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.orange.withValues(alpha: 0.06),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.orange.withValues(alpha: 0.3)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.pending_actions_rounded,
+                            color: Colors.orange, size: 16),
+                        SizedBox(width: 6),
+                        Text(
+                          'Pending HOD Review',
+                          style: TextStyle(
+                            color: Colors.orange,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: () => _handleApprove(request),
-                      icon: const Icon(Icons.check_rounded, size: 18, color: AppColors.white),
-                      label: const Text('APPROVE', style: TextStyle(color: AppColors.white, fontWeight: FontWeight.bold)),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.green,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                      ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: () => _handleReject(request),
+                            icon: const Icon(Icons.close_rounded,
+                                size: 18, color: Colors.redAccent),
+                            label: const Text('REJECT',
+                                style: TextStyle(
+                                    color: Colors.redAccent,
+                                    fontWeight: FontWeight.bold)),
+                            style: OutlinedButton.styleFrom(
+                              side: const BorderSide(color: Colors.redAccent),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: ElevatedButton.icon(
+                            onPressed: () => _handleApprove(request),
+                            icon: const Icon(Icons.check_rounded,
+                                size: 18, color: AppColors.white),
+                            label: const Text('ACCEPT',
+                                style: TextStyle(
+                                    color: AppColors.white,
+                                    fontWeight: FontWeight.bold)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.green,
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ],
           ],
@@ -397,11 +579,15 @@ class _FacultyRequestsScreenState extends State<FacultyRequestsScreen> with Sing
       children: [
         Icon(icon, size: 15, color: AppColors.secondaryText),
         const SizedBox(width: 6),
-        Text('$label: ', style: const TextStyle(color: AppColors.secondaryText, fontSize: 12)),
+        Text('$label: ',
+            style: const TextStyle(color: AppColors.secondaryText, fontSize: 12)),
         Expanded(
           child: Text(
             value,
-            style: const TextStyle(color: AppColors.darkText, fontSize: 12, fontWeight: FontWeight.w600),
+            style: const TextStyle(
+                color: AppColors.darkText,
+                fontSize: 12,
+                fontWeight: FontWeight.w600),
             overflow: TextOverflow.ellipsis,
           ),
         ),

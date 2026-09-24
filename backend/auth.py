@@ -60,10 +60,30 @@ def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session 
         raise credentials_exception
     return user
 
+def is_hod_or_admin_user(user: User) -> bool:
+    if not user:
+        return False
+    role_upper = (user.role or "").upper()
+    if role_upper in ["ADMIN", "HOD"]:
+        return True
+    if user.teacher_profile:
+        desig_upper = (user.teacher_profile.designation or "").upper()
+        if "HOD" in desig_upper or "HEAD OF" in desig_upper:
+            return True
+    return False
+
 def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    if current_user.role.upper() != "ADMIN":
+    if (current_user.role or "").upper() != "ADMIN":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required"
+        )
+    return current_user
+
+def require_hod_or_admin(current_user: User = Depends(get_current_user)) -> User:
+    if not is_hod_or_admin_user(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied. HOD or Admin privileges required."
         )
     return current_user

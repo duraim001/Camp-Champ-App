@@ -86,18 +86,29 @@ class _FacultyRegistrationScreenState extends State<FacultyRegistrationScreen> {
     });
 
     if (result['success'] == true) {
+      final req = result['request'];
+      final requestId = (req != null && req.id.isNotEmpty)
+          ? req.id
+          : (result['request_id']?.toString() ?? 'FAC-0001');
+      final alreadyExists = result['already_exists'] == true;
+      final overrideMessage = result['message']?.toString();
+
       showDialog(
         context: context,
         barrierDismissible: false,
         builder: (ctx) => AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: const Row(
+          title: Row(
             children: [
-              Icon(Icons.check_circle_rounded, color: Colors.green, size: 28),
-              SizedBox(width: 10),
+              Icon(
+                alreadyExists ? Icons.info_rounded : Icons.check_circle_rounded,
+                color: alreadyExists ? Colors.orange : Colors.green,
+                size: 28,
+              ),
+              const SizedBox(width: 10),
               Text(
-                'Request Submitted',
-                style: TextStyle(
+                alreadyExists ? 'Already Submitted' : 'Request Submitted',
+                style: const TextStyle(
                   color: AppColors.primaryPurple,
                   fontSize: 18,
                   fontWeight: FontWeight.bold,
@@ -105,9 +116,58 @@ class _FacultyRegistrationScreenState extends State<FacultyRegistrationScreen> {
               ),
             ],
           ),
-          content: const Text(
-            'Your faculty account request has been submitted successfully.\n\nYour account is now PENDING and waiting for Admin approval before you can log in.',
-            style: TextStyle(color: AppColors.darkText, fontSize: 13, height: 1.4),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                overrideMessage ??
+                    'Your faculty account request has been submitted successfully to the database.\n',
+                style: const TextStyle(color: AppColors.darkText, fontSize: 13, height: 1.4),
+              ),
+              if (!alreadyExists) const SizedBox(height: 4),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.primaryPurple.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.primaryPurple.withValues(alpha: 0.2)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'FACULTY REQUEST ID',
+                      style: TextStyle(fontSize: 10, color: AppColors.secondaryText, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      requestId,
+                      style: const TextStyle(fontSize: 16, color: AppColors.primaryPurple, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        const Icon(Icons.hourglass_top_rounded, size: 14, color: Colors.orange),
+                        const SizedBox(width: 4),
+                        const Text(
+                          'STATUS: PENDING',
+                          style: TextStyle(fontSize: 11, color: Colors.orange, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                alreadyExists
+                    ? 'Please wait for the HOD to review your existing request.'
+                    : 'Your request is now saved and waiting for HOD (Head of Department) approval before access is granted.',
+                style: const TextStyle(color: AppColors.secondaryText, fontSize: 12, height: 1.4),
+              ),
+            ],
           ),
           actions: [
             ElevatedButton(
@@ -182,7 +242,7 @@ class _FacultyRegistrationScreenState extends State<FacultyRegistrationScreen> {
                             ),
                             SizedBox(height: 2),
                             Text(
-                              'Fill in your details. Account requires Admin approval before access is granted.',
+                              'Fill in your details. Account requires HOD approval before access is granted.',
                               style: TextStyle(color: AppColors.secondaryText, fontSize: 12),
                             ),
                           ],

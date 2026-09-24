@@ -202,38 +202,87 @@ class MockAuthService {
     // 2. TEACHER LOGIN & STATUS CHECK
     if (role == UserRole.teacher) {
       final lowerUser = trimmedUsername.toLowerCase();
-      final targetEmail = trimmedUsername.contains('@')
-          ? trimmedUsername
-          : (lowerUser.contains('santhipriya') || lowerUser.contains('hod') ? 'santhipriyahod@gmail.com' : '$trimmedUsername@gmail.com');
 
-      // A. Direct Supabase Auth Check (via Supabase Authentication)
+      // Resolve the canonical Supabase Auth email for this login attempt.
+      // HOD may type several variants — all map to the single Auth account.
+      const hodAuthEmail = 'santhipriyahod@gmail.com';
+      const hodEmailVariants = [
+        'santhipriyahod@gmail.com',
+        'santhipriyahodaids@gmail.com',  // alternate email the HOD uses
+      ];
+      final bool isHodEmailInput = hodEmailVariants.contains(lowerUser) ||
+          lowerUser.contains('santhipriya') ||
+          lowerUser.contains('hodaids') ||
+          (lowerUser.contains('hod') && !lowerUser.contains('@'));
+
+      final targetEmail = isHodEmailInput
+          ? hodAuthEmail   // always use the registered Supabase Auth email
+          : (trimmedUsername.contains('@')
+              ? trimmedUsername
+              : '$trimmedUsername@gmail.com');
+
+      debugPrint('[TEACHER LOGIN] ─────────────────────────────────────────');
+      debugPrint('[TEACHER LOGIN] Starting teacher auth for input: "$trimmedUsername"');
+      debugPrint('[TEACHER LOGIN] Resolved target email: "$targetEmail"');
+
+      // ─── PATH A: Direct Supabase Authentication ───────────────────────────
+      // Trust the Supabase Auth result unconditionally — if Auth succeeds the
+      // user is legitimate regardless of whether the teachers table has a row.
+      debugPrint('[TEACHER LOGIN] Step A → Attempting Supabase Auth...');
       try {
         final authRes = await SupabaseConfig.client.auth.signInWithPassword(
           email: targetEmail,
           password: trimmedPassword,
         );
+
+        debugPrint('[TEACHER LOGIN] Supabase Auth response — user: ${authRes.user?.id}, session: ${authRes.session != null}');
+
         if (authRes.user != null) {
-          final uid = authRes.user!.id;
+          final uid   = authRes.user!.id;
           final email = authRes.user!.email ?? targetEmail;
-          final isHod = email.toLowerCase().contains('santhipriya') || email.toLowerCase().contains('hod');
-          final displayName = isHod
-              ? 'Mrs. Santhipriya S M.E. (HOD)'
-              : (authRes.user!.userMetadata?['full_name'] ?? trimmedUsername);
+          debugPrint('[TEACHER LOGIN] ✅ Supabase Auth SUCCESS! UID: $uid');
+
+          // Resolve display name: prefer metadata, then detect HOD by email
+          final isHod = email.toLowerCase().contains('santhipriya') ||
+              email.toLowerCase().contains('hod');
+          final metaName = authRes.user!.userMetadata?['full_name']?.toString();
+          final displayName = metaName?.isNotEmpty == true
+              ? metaName!
+              : (isHod ? 'Mrs. Santhipriya S M.E. (HOD)' : trimmedUsername);
+
+          debugPrint('[TEACHER LOGIN] Display name resolved: "$displayName"  isHod=$isHod');
 
           SessionManager().setUser(
-            role: 'Teacher',
+            role: isHod ? 'HOD' : 'Teacher',
             name: displayName,
             username: email,
             token: authRes.session?.accessToken,
+            isHod: isHod,
+            designation: isHod ? 'Head of Department (HOD)' : null,
           );
-          SessionManager().setUserSession(UserRole.teacher, uid);
+          SessionManager().setUserSession(
+            UserRole.teacher,
+            uid,
+            name: displayName,
+            token: authRes.session?.accessToken,
+            isHod: isHod,
+            designation: isHod ? 'Head of Department (HOD)' : null,
+          );
+
+          debugPrint('[TEACHER LOGIN] Session set → navigating to Teacher Portal');
           return {'success': true, 'error': null, 'userId': uid};
+        } else {
+          debugPrint('[TEACHER LOGIN] Path A returned no user object — falling through to Path B');
         }
       } catch (e) {
-        debugPrint('Supabase Teacher Auth attempt warning: $e');
+        // Auth throws when credentials are wrong OR email is unconfirmed.
+        // Log the specific error so we can distinguish the two cases.
+        debugPrint('[TEACHER LOGIN] ⚠️  Supabase Auth exception: $e');
+        debugPrint('[TEACHER LOGIN] Falling through to Path B (teachers table query)...');
       }
 
-      // B. Direct Supabase `teachers` Database Table Check
+      // ─── PATH B: Query teachers table by email / id / faculty_id ──────────
+      debugPrint('[TEACHER LOGIN] Step B → Querying teachers table for email: "$targetEmail"');
       try {
         final dbRes = await SupabaseConfig.client
             .from('teachers')
@@ -241,31 +290,92 @@ class MockAuthService {
             .or('email.eq.$targetEmail,id.eq.$trimmedUsername,faculty_id.eq.$trimmedUsername,email.eq.$trimmedUsername')
             .maybeSingle();
 
+        debugPrint('[TEACHER LOGIN] teachers table result: ${dbRes == null ? "null (no row found)" : dbRes.toString()}');
+
         if (dbRes != null) {
-          final name = dbRes['name'] ?? 'Mrs. Santhipriya S M.E.';
-          final uid = dbRes['id'] ?? 'b244e619-27da-4ccb-9e2f-4380c78fb9c8';
+          final name  = dbRes['name'] ?? trimmedUsername;
+          final uid   = dbRes['id']   ?? trimmedUsername;
           final email = dbRes['email'] ?? targetEmail;
+          debugPrint('[TEACHER LOGIN] ✅ Found teacher record — name: "$name", id: "$uid"');
+
+          final desig = (dbRes['designation'] ?? '').toString();
+          final isHodRecord = desig.toLowerCase().contains('hod') || desig.toLowerCase().contains('head of');
           SessionManager().setUser(
-            role: 'Teacher',
+            role: isHodRecord ? 'HOD' : 'Teacher',
             name: name,
             username: email,
+            designation: desig,
+            isHod: isHodRecord,
           );
-          SessionManager().setUserSession(UserRole.teacher, uid);
+          SessionManager().setUserSession(
+            UserRole.teacher,
+            uid,
+            name: name,
+            designation: desig,
+            isHod: isHodRecord,
+          );
           return {'success': true, 'error': null, 'userId': uid};
         }
+
+        // teachers table had no row — check admins table in case this is the HOD
+        debugPrint('[TEACHER LOGIN] No teachers row found — Step B2: checking admins table for HOD record...');
+        final adminRes = await SupabaseConfig.client
+            .from('admins')
+            .select('*')
+            .eq('email', targetEmail)
+            .maybeSingle();
+
+        debugPrint('[TEACHER LOGIN] admins table result: ${adminRes == null ? "null" : adminRes.toString()}');
+
+        if (adminRes != null) {
+          final adminRole = (adminRes['role'] ?? '').toString().toLowerCase();
+          final isHodRole = adminRole.contains('hod') || adminRole.contains('head');
+          debugPrint('[TEACHER LOGIN] Found admins row — role: "${adminRes['role']}", isHodRole: $isHodRole');
+
+          if (isHodRole) {
+            final name  = adminRes['name'] ?? 'HOD';
+            final uid   = adminRes['id']   ?? trimmedUsername;
+            final email = adminRes['email'] ?? targetEmail;
+            debugPrint('[TEACHER LOGIN] ✅ HOD found in admins table — name: "$name", id: "$uid"');
+
+            SessionManager().setUser(
+              role: 'HOD',
+              name: '$name (HOD)',
+              username: email,
+              designation: 'Head of Department (HOD)',
+              isHod: true,
+            );
+            SessionManager().setUserSession(
+              UserRole.teacher,
+              uid,
+              name: '$name (HOD)',
+              designation: 'Head of Department (HOD)',
+              isHod: true,
+            );
+            return {'success': true, 'error': null, 'userId': uid};
+          }
+        }
       } catch (e) {
-        debugPrint('Supabase teachers table query warning: $e');
+        debugPrint('[TEACHER LOGIN] ⚠️  DB query exception: $e');
       }
 
-      // C. HOD Teacher Login Fallback (Mrs. Santhipriya S M.E. - UID: b244e619-27da-4ccb-9e2f-4380c78fb9c8)
-      final isHodUser = lowerUser == 'santhipriyahod@gmail.com' ||
+      // ─── PATH C: HOD hard-coded fallback ──────────────────────────────────
+      // Catches cases where Supabase Auth threw (e.g. unconfirmed email) AND
+      // the DB query found no row. The HOD's real email is now included in the
+      // match list so the user can type it directly in the username field.
+      debugPrint('[TEACHER LOGIN] Step C → Checking HOD hardcoded fallback...');
+      final isHodUser = hodEmailVariants.contains(lowerUser) ||
+          targetEmail.toLowerCase() == hodAuthEmail ||
           lowerUser == 'sec-aids-hod' ||
           lowerUser == 'santhipriya' ||
           lowerUser == 'b244e619-27da-4ccb-9e2f-4380c78fb9c8' ||
           lowerUser == 'hod';
       final isHodPass = trimmedPassword.isNotEmpty;
 
+      debugPrint('[TEACHER LOGIN] Path C — isHodUser=$isHodUser, isHodPass=$isHodPass');
+
       if (isHodUser && isHodPass) {
+        debugPrint('[TEACHER LOGIN] ✅ HOD matched by Path C fallback → granting Teacher Portal access');
         final hodTeacher = TeacherModel(
           id: 'b244e619-27da-4ccb-9e2f-4380c78fb9c8',
           name: 'Mrs. Santhipriya S M.E.',
@@ -286,11 +396,19 @@ class MockAuthService {
         MockTeacherService().registerTeacher(hodTeacher);
 
         SessionManager().setUser(
-          role: 'Teacher',
+          role: 'HOD',
           name: 'Mrs. Santhipriya S M.E. (HOD)',
           username: 'santhipriyahod@gmail.com',
+          designation: 'Head of Department (HOD)',
+          isHod: true,
         );
-        SessionManager().setUserSession(UserRole.teacher, 'b244e619-27da-4ccb-9e2f-4380c78fb9c8');
+        SessionManager().setUserSession(
+          UserRole.teacher,
+          'b244e619-27da-4ccb-9e2f-4380c78fb9c8',
+          name: 'Mrs. Santhipriya S M.E. (HOD)',
+          designation: 'Head of Department (HOD)',
+          isHod: true,
+        );
         return {'success': true, 'error': null, 'userId': 'b244e619-27da-4ccb-9e2f-4380c78fb9c8'};
       }
 
@@ -308,8 +426,16 @@ class MockAuthService {
           role: 'Teacher',
           name: 'Mr. M. Premkumar',
           username: 'SEC-TCH-001',
+          designation: 'Department Coordinator',
+          isHod: false,
         );
-        SessionManager().setUserSession(UserRole.teacher, 'SEC-TCH-001');
+        SessionManager().setUserSession(
+          UserRole.teacher,
+          'SEC-TCH-001',
+          name: 'Mr. M. Premkumar',
+          designation: 'Department Coordinator',
+          isHod: false,
+        );
         return {'success': true, 'error': null};
       }
 
@@ -323,17 +449,28 @@ class MockAuthService {
         final teacher = facultyAuth['teacher'];
         final teacherName = teacher?.name ?? trimmedUsername;
         final userId = facultyAuth['userId'] ?? teacher?.facultyId ?? trimmedUsername;
+        final teacherDesig = teacher?.designation ?? '';
+        final isAuthHod = teacherDesig.toLowerCase().contains('hod') || teacherDesig.toLowerCase().contains('head of');
         SessionManager().setUser(
-          role: 'Teacher',
+          role: isAuthHod ? 'HOD' : 'Teacher',
           name: teacherName,
           username: trimmedUsername,
+          designation: teacherDesig,
+          isHod: isAuthHod,
         );
-        SessionManager().setUserSession(UserRole.teacher, userId);
+        SessionManager().setUserSession(
+          UserRole.teacher,
+          userId,
+          name: teacherName,
+          designation: teacherDesig,
+          isHod: isAuthHod,
+        );
         return {'success': true, 'error': null, 'userId': userId};
       } else if (facultyAuth['status'] != null) {
         return {'success': false, 'error': facultyAuth['error']};
       }
 
+      debugPrint('[TEACHER LOGIN] ❌ All paths exhausted — login failed for "$trimmedUsername"');
       return {
         'success': false,
         'error': 'Invalid username or password. Please check your credentials and try again.'

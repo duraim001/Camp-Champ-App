@@ -12,27 +12,39 @@ from schemas.faculty_schemas import (
     AdminApprovalResponse, 
     TeacherResponse
 )
-from auth import require_admin, get_current_user
+from auth import require_admin, require_hod_or_admin, get_current_user
 
 router = APIRouter(prefix="/admin", tags=["Administrator"])
 
 @router.get("/faculty-requests", response_model=List[FacultyRequestResponse])
+@router.get("/teacher-requests", response_model=List[FacultyRequestResponse])
 def get_faculty_requests(
     status_filter: Optional[str] = None,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_admin)
+    admin: User = Depends(require_hod_or_admin)
 ):
     query = db.query(FacultyAccountRequest)
+    # HODs see requests matching their own department; Admins see all
+    if (admin.role or "").upper() != "ADMIN":
+        dept_val = None
+        if admin.department:
+            dept_val = admin.department.name
+        elif admin.teacher_profile and admin.teacher_profile.department:
+            dept_val = admin.teacher_profile.department.name
+        if dept_val:
+            query = query.filter(FacultyAccountRequest.department.ilike(f"%{dept_val}%"))
+
     if status_filter and status_filter.upper() != "ALL":
         query = query.filter(FacultyAccountRequest.status == status_filter.upper())
     requests = query.order_by(FacultyAccountRequest.requested_at.desc()).all()
     return requests
 
 @router.post("/faculty-requests/{request_id}/approve", response_model=AdminApprovalResponse)
+@router.post("/teacher-requests/{request_id}/approve", response_model=AdminApprovalResponse)
 def approve_faculty_request(
     request_id: str,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_admin)
+    admin: User = Depends(require_hod_or_admin)
 ):
     # 1. Load pending request
     req = db.query(FacultyAccountRequest).filter(FacultyAccountRequest.id == request_id).first()
@@ -163,11 +175,12 @@ def approve_faculty_request(
         )
 
 @router.post("/faculty-requests/{request_id}/reject", response_model=dict)
+@router.post("/teacher-requests/{request_id}/reject", response_model=dict)
 def reject_faculty_request(
     request_id: str,
     reason: Optional[str] = "Application does not meet institutional criteria.",
     db: Session = Depends(get_db),
-    admin: User = Depends(require_admin)
+    admin: User = Depends(require_hod_or_admin)
 ):
     req = db.query(FacultyAccountRequest).filter(FacultyAccountRequest.id == request_id).first()
     if not req:

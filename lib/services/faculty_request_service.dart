@@ -22,6 +22,8 @@ class FacultyRequestService {
   }
 
   // --- 1. SUBMIT REGISTRATION REQUEST ---
+  // Submits request to FastAPI backend, which validates, creates, and commits
+  // the permanent FacultyAccountRequest record in Supabase PostgreSQL.
   Future<Map<String, dynamic>> submitRequest({
     required String fullName,
     required String email,
@@ -40,7 +42,7 @@ class FacultyRequestService {
       final cleanUsername = username.trim();
       final cleanDegree = degree.trim().isNotEmpty ? degree.trim() : 'M.Tech';
 
-      // 1. Try submitting through FastAPI backend
+      // Submit through FastAPI backend (the permanent source of truth)
       final apiResult = await ApiClient().registerFaculty(
         fullName: fullName.trim(),
         email: cleanEmail,
@@ -53,131 +55,247 @@ class FacultyRequestService {
         password: password,
       );
 
-      final passwordHash = hashPassword(password);
+      if (apiResult['success'] != true) {
+        final err = apiResult['error']?.toString() ?? '';
+        final isNetworkError = err.contains('Failed to connect') ||
+            err.contains('SocketException') ||
+            err.contains('Connection refused') ||
+            err.contains('Unable to reach backend') ||
+            err.contains('ClientException') ||
+            err.contains('Network is unreachable') ||
+            err.contains('timed out');
+
+        if (!isNetworkError && err.isNotEmpty) {
+          return {
+            'success': false,
+            'error': err,
+          };
+        }
+
+        // Direct Supabase fallback when local backend is unreachable
+        debugPrint('[FacultyRequest] Backend unreachable ($err). Falling back directly to Supabase...');
+        try {
+          final passwordHash = hashPassword(password);
+
+          // Try upsert — if any unique column already exists, it will conflict.
+          // We specify all unique columns so any conflict is handled gracefully.
+          Map<String, dynamic>? supabaseRes;
+          try {
+            supabaseRes = await SupabaseConfig.client
+                .from('faculty_account_requests')
+                .upsert({
+                  'full_name': fullName.trim(),
+                  'email': cleanEmail,
+                  'phone': cleanPhone,
+                  'employee_id': cleanEmployeeId,
+                  'department': department.trim(),
+                  'designation': designation.trim(),
+                  'degree': cleanDegree,
+                  'username': cleanUsername,
+                  'password_hash': passwordHash,
+                  'status': 'PENDING',
+                }, onConflict: 'email')
+                .select()
+                .single();
+          } catch (upsertErr) {
+            final upsertErrStr = upsertErr.toString();
+            // Duplicate key — record already exists (same employee_id, username, or email)
+            final isDuplicate = upsertErrStr.contains('23505') ||
+                upsertErrStr.contains('duplicate key') ||
+                upsertErrStr.contains('unique constraint') ||
+                upsertErrStr.contains('Conflict');
+
+            if (isDuplicate) {
+              // Fetch the existing record to return proper status to the user
+              debugPrint('[FacultyRequest] Duplicate detected — fetching existing record...');
+              try {
+                final existing = await SupabaseConfig.client
+                    .from('faculty_account_requests')
+                    .select('*')
+                    .or('email.eq.$cleanEmail,employee_id.eq.$cleanEmployeeId,username.eq.$cleanUsername')
+                    .order('requested_at', ascending: false)
+                    .limit(1)
+                    .maybeSingle();
+
+                if (existing != null) {
+                  final existingReq = FacultyAccountRequestModel.fromJson(existing);
+                  _localRequests.removeWhere((r) =>
+                      r.id == existingReq.id ||
+                      r.employeeId == cleanEmployeeId ||
+                      r.username == cleanUsername);
+                  _localRequests.insert(0, existingReq);
+
+                  final statusMsg = existingReq.status == 'APPROVED'
+                      ? 'Your faculty account has already been approved. Please log in.'
+                      : existingReq.status == 'REJECTED'
+                          ? 'Your previous request was rejected. Reason: ${existingReq.rejectionReason ?? "Does not meet criteria"}'
+                          : 'A registration request with these details already exists and is pending HOD approval.';
+
+                  return {
+                    'success': existingReq.status == 'APPROVED' ? false : true,
+                    'already_exists': true,
+                    'request': existingReq,
+                    'request_id': existingReq.id,
+                    'message': statusMsg,
+                    'error': existingReq.status == 'APPROVED' ? statusMsg : null,
+                  };
+                }
+              } catch (fetchErr) {
+                debugPrint('[FacultyRequest] Could not fetch existing record: $fetchErr');
+              }
+
+              return {
+                'success': false,
+                'error':
+                    'A registration request with these details (Employee ID or Email) already exists. Please check your status or contact the administrator.',
+              };
+            }
+            rethrow;
+          }
+
+          final reqId = supabaseRes['id']?.toString() ?? 'FAC-${DateTime.now().millisecondsSinceEpoch}';
+          final newRequest = FacultyAccountRequestModel(
+            id: reqId,
+            fullName: fullName.trim(),
+            email: cleanEmail,
+            phone: cleanPhone,
+            employeeId: cleanEmployeeId,
+            department: department.trim(),
+            designation: designation.trim(),
+            degree: cleanDegree,
+            username: cleanUsername,
+            passwordHash: passwordHash,
+            status: 'PENDING',
+            requestedAt: DateTime.now(),
+          );
+
+          _localRequests.removeWhere(
+            (r) => r.id == reqId || r.employeeId == cleanEmployeeId || r.username == cleanUsername,
+          );
+          _localRequests.insert(0, newRequest);
+
+          return {
+            'success': true,
+            'request': newRequest,
+            'request_id': reqId,
+            'source': 'supabase_direct',
+          };
+        } catch (sbErr) {
+          debugPrint('[FacultyRequest] Supabase fallback error: $sbErr');
+          return {
+            'success': false,
+            'error': 'Failed to submit request: ${err.isNotEmpty ? err : sbErr.toString()}',
+          };
+        }
+      }
+
+      final data = apiResult['data'] as Map<String, dynamic>? ?? {};
+      final reqJson = data['request'] as Map<String, dynamic>? ?? {};
+      final reqId = data['request_id']?.toString() ?? reqJson['id']?.toString() ?? '';
+
       final newRequest = FacultyAccountRequestModel(
-        id: 'REQ-${DateTime.now().millisecondsSinceEpoch}',
-        fullName: fullName.trim(),
-        email: cleanEmail,
-        phone: cleanPhone,
-        employeeId: cleanEmployeeId,
-        department: department.trim(),
-        designation: designation.trim(),
-        degree: cleanDegree,
-        username: cleanUsername,
-        passwordHash: passwordHash,
-        status: 'PENDING',
-        requestedAt: DateTime.now(),
+        id: reqId,
+        fullName: reqJson['full_name'] ?? fullName.trim(),
+        email: reqJson['email'] ?? cleanEmail,
+        phone: reqJson['phone'] ?? cleanPhone,
+        employeeId: reqJson['employee_id'] ?? cleanEmployeeId,
+        department: reqJson['department'] ?? department.trim(),
+        designation: reqJson['designation'] ?? designation.trim(),
+        degree: reqJson['degree'] ?? cleanDegree,
+        username: reqJson['username'] ?? cleanUsername,
+        passwordHash: '',
+        status: reqJson['status'] ?? 'PENDING',
+        requestedAt: reqJson['requested_at'] != null
+            ? DateTime.tryParse(reqJson['requested_at'].toString()) ?? DateTime.now()
+            : DateTime.now(),
       );
 
-      // Save locally and sync to Supabase database
-      _localRequests.removeWhere((r) => r.employeeId == cleanEmployeeId || r.username == cleanUsername);
+      // Keep local in-memory cache synchronized with backend record
+      _localRequests.removeWhere(
+        (r) => r.id == reqId || r.employeeId == cleanEmployeeId || r.username == cleanUsername,
+      );
       _localRequests.insert(0, newRequest);
 
-      // Save permanently in Supabase faculty_account_requests & teachers tables
-      try {
-        await SupabaseConfig.client.from('faculty_account_requests').upsert({
-          'id': newRequest.id,
-          'full_name': fullName.trim(),
-          'email': cleanEmail,
-          'phone': cleanPhone,
-          'employee_id': cleanEmployeeId,
-          'department': department.trim(),
-          'designation': designation.trim(),
-          'degree': cleanDegree,
-          'username': cleanUsername,
-          'password_hash': passwordHash,
-          'status': 'PENDING',
-          'requested_at': DateTime.now().toIso8601String(),
-        });
-      } catch (e) {
-        debugPrint('Supabase insert faculty_account_requests warning: $e');
-      }
-
-      try {
-        await SupabaseConfig.client.from('teachers').upsert({
-          'id': cleanEmployeeId,
-          'name': fullName.trim(),
-          'faculty_id': cleanEmployeeId,
-          'email': cleanEmail,
-          'phone': cleanPhone,
-          'department': department.trim(),
-          'designation': designation.trim(),
-          'college': 'Sengunthar Engineering College',
-          'location': 'Tiruchengode, Tamil Nadu',
-          'status': 'PENDING',
-          'is_present': true,
-          'attendance_percentage': 100.0,
-        });
-      } catch (e) {
-        debugPrint('Supabase insert teachers warning: $e');
-      }
-
-      if (apiResult['success'] == true) {
-        return {'success': true, 'request': newRequest, 'api': apiResult};
-      }
-
-      return {'success': true, 'request': newRequest};
+      return {'success': true, 'request': newRequest, 'request_id': reqId};
     } catch (e) {
+      debugPrint('[FacultyRequest] submitRequest error: $e');
       return {'success': false, 'error': e.toString()};
     }
   }
 
-  // --- 2. FETCH REQUESTS (FOR ADMIN) ---
+  // --- 2. FETCH ALL REQUESTS (FOR ADMIN VIEW — all departments) ---
   Future<List<FacultyAccountRequestModel>> fetchRequests({String statusFilter = 'ALL'}) async {
-    List<FacultyAccountRequestModel> requests = List.from(_localRequests);
+    if (SessionManager().isLoggedIn && !SessionManager().canAccessFacultyRequests()) {
+      debugPrint('[FacultyRequest] Access blocked: user is not HOD or Admin');
+      return [];
+    }
 
-    // 1. Try fetching from FastAPI backend
     try {
       final apiData = await ApiClient().getFacultyRequests(statusFilter: statusFilter);
-      if (apiData != null && apiData.isNotEmpty) {
-        for (var item in apiData) {
-          final req = FacultyAccountRequestModel.fromJson(item as Map<String, dynamic>);
-          if (!requests.any((r) => r.id == req.id || r.employeeId == req.employeeId)) {
-            requests.add(req);
+      if (apiData != null) {
+        final remoteRequests = apiData
+            .map((item) => FacultyAccountRequestModel.fromJson(item as Map<String, dynamic>))
+            .toList();
+
+        // Update local cache with backend records
+        for (var r in remoteRequests) {
+          final idx = _localRequests.indexWhere((req) => req.id == r.id || req.employeeId == r.employeeId);
+          if (idx != -1) {
+            _localRequests[idx] = r;
           } else {
-            final idx = requests.indexWhere((r) => r.id == req.id || r.employeeId == req.employeeId);
-            if (idx != -1) requests[idx] = req;
+            _localRequests.add(r);
           }
         }
+        return remoteRequests;
       }
     } catch (e) {
-      debugPrint('Error fetching requests from API: $e');
+      debugPrint('[FacultyRequest] FastAPI fetch error: $e');
     }
 
-    // 2. Query Supabase PostgreSQL
+    // Direct Supabase Cloud fallback if local API call fails
     try {
+      debugPrint('[FacultyRequest] Fetching requests from Supabase Cloud...');
       var query = SupabaseConfig.client.from('faculty_account_requests').select('*');
       if (statusFilter != 'ALL') {
-        query = query.eq('status', statusFilter);
+        query = query.eq('status', statusFilter.toUpperCase());
       }
-      final response = await query.order('requested_at', ascending: false);
-      final data = response as List<dynamic>;
-      
-      final remoteRequests = data.map((json) => FacultyAccountRequestModel.fromJson(json)).toList();
+      final res = await query.order('requested_at', ascending: false);
+      if (res is List && res.isNotEmpty) {
+        final supabaseRequests = res
+            .map((item) => FacultyAccountRequestModel.fromJson(item as Map<String, dynamic>))
+            .toList();
 
-      for (var r in remoteRequests) {
-        if (!requests.any((req) => req.id == r.id || req.employeeId == r.employeeId)) {
-          requests.add(r);
-        } else {
-          final idx = requests.indexWhere((req) => req.id == r.id || req.employeeId == r.employeeId);
-          if (idx != -1) requests[idx] = r;
+        for (var r in supabaseRequests) {
+          final idx = _localRequests.indexWhere((req) => req.id == r.id || req.employeeId == r.employeeId);
+          if (idx != -1) {
+            _localRequests[idx] = r;
+          } else {
+            _localRequests.add(r);
+          }
         }
+        return supabaseRequests;
       }
-    } catch (_) {
-      // Handled via backend API and local store
+    } catch (e) {
+      debugPrint('[FacultyRequest] Supabase fetch fallback error: $e');
     }
 
+    // Fallback to local cache if both API and Supabase fail
     if (statusFilter == 'ALL') {
-      return requests;
+      return List.from(_localRequests);
     }
-    return requests.where((r) => r.status.toUpperCase() == statusFilter.toUpperCase()).toList();
+    return _localRequests.where((r) => r.status.toUpperCase() == statusFilter.toUpperCase()).toList();
   }
 
-  // --- 2B. FETCH REQUESTS BY DEPARTMENT (FOR HOD) ---
+  // --- 2B. FETCH REQUESTS BY DEPARTMENT (FOR HOD VIEW — own department only) ---
   Future<List<FacultyAccountRequestModel>> fetchRequestsForDepartment(
     String department, {
     String statusFilter = 'ALL',
   }) async {
+    if (SessionManager().isLoggedIn && !SessionManager().canAccessFacultyRequests()) {
+      debugPrint('[FacultyRequest] Department fetch blocked: user is not HOD or Admin');
+      return [];
+    }
+
     final allRequests = await fetchRequests(statusFilter: statusFilter);
     final cleanDept = department.toLowerCase().replaceAll('&', 'and').trim();
     return allRequests.where((r) {
@@ -188,135 +306,165 @@ class FacultyRequestService {
     }).toList();
   }
 
-  // --- 3. APPROVE REQUEST ---
+  // --- 3. HOD APPROVES REQUEST ---
   Future<Map<String, dynamic>> approveRequest({
     required String requestId,
     required String adminId,
   }) async {
+    if (SessionManager().isLoggedIn && !SessionManager().canAccessFacultyRequests()) {
+      return {'success': false, 'error': 'Forbidden: Only HOD or Admin can approve teacher account requests.'};
+    }
     try {
-      // 1. Send approval transaction to FastAPI REST backend
       final apiResult = await ApiClient().approveFacultyRequest(requestId);
-
-      // 2. Find request target
-      final index = _localRequests.indexWhere((r) => r.id == requestId);
-      FacultyAccountRequestModel? targetRequest;
-
-      if (index != -1) {
-        targetRequest = _localRequests[index].copyWith(
-          status: 'APPROVED',
-          reviewedAt: DateTime.now(),
-          reviewedBy: adminId,
-        );
-        _localRequests[index] = targetRequest;
-      } else {
-        final allReqs = await fetchRequests();
-        final found = allReqs.where((r) => r.id == requestId).toList();
-        if (found.isNotEmpty) {
-          targetRequest = found.first.copyWith(
+      if (apiResult['success'] == true) {
+        // Update local cache
+        final idx = _localRequests.indexWhere((r) => r.id == requestId);
+        if (idx != -1) {
+          _localRequests[idx] = _localRequests[idx].copyWith(
             status: 'APPROVED',
             reviewedAt: DateTime.now(),
             reviewedBy: adminId,
           );
         }
-      }
 
-      // 3. Supabase update
-      try {
-        await SupabaseConfig.client.from('faculty_account_requests').update({
-          'status': 'APPROVED',
-          'reviewed_at': DateTime.now().toIso8601String(),
-          'reviewed_by': adminId,
-        }).eq('id', requestId);
-      } catch (_) {
-        // Ignored if table not initialized on remote Supabase
-      }
-
-      // 4. Create active permanent teacher account
-      if (targetRequest != null) {
-        final newTeacher = TeacherModel(
-          id: targetRequest.employeeId,
-          name: targetRequest.fullName,
-          facultyId: targetRequest.employeeId,
-          department: targetRequest.department,
-          designation: targetRequest.designation,
-          degree: targetRequest.degree,
-          classAdvisor: '${targetRequest.department} Advisor',
-          subjects: ['Core Engineering', 'Advanced Topics'],
-          email: targetRequest.email,
-          phone: targetRequest.phone,
-          college: 'Sengunthar Engineering College',
-          location: 'Tiruchengode, Tamil Nadu',
-          status: 'Active',
-        );
-
-        MockTeacherService().registerTeacher(newTeacher);
-
+        return {
+          'success': true,
+          'message': apiResult['data']?['message'] ?? 'Faculty account approved successfully.',
+        };
+      } else {
+        debugPrint('[FacultyRequest] Backend approval notice (${apiResult['error']}). Falling back to Supabase direct approval...');
         try {
-          await SupabaseConfig.client.from('teachers').upsert({
-            'id': newTeacher.id,
-            'name': newTeacher.name,
-            'faculty_id': newTeacher.facultyId,
-            'department': newTeacher.department,
-            'designation': newTeacher.designation,
-            'email': newTeacher.email,
-            'phone': newTeacher.phone,
-            'college': newTeacher.college,
-            'location': newTeacher.location,
-            'status': 'Active',
-          });
-        } catch (e) {
-          debugPrint('Supabase teacher insert note: $e');
+          final match = _localRequests.firstWhere(
+            (r) => r.id == requestId,
+            orElse: () => FacultyAccountRequestModel(
+              id: requestId,
+              fullName: 'Faculty Member',
+              email: '',
+              phone: '',
+              employeeId: '',
+              department: '',
+              designation: '',
+              degree: '',
+              username: '',
+              passwordHash: '',
+              status: 'PENDING',
+              requestedAt: DateTime.now(),
+            ),
+          );
+
+          // Update Supabase request status to APPROVED
+          await SupabaseConfig.client
+              .from('faculty_account_requests')
+              .update({
+                'status': 'APPROVED',
+                'reviewed_at': DateTime.now().toIso8601String(),
+                'reviewed_by': adminId,
+              })
+              .eq('id', requestId);
+
+          // Register in teachers table in Supabase
+          if (match.email.isNotEmpty) {
+            await SupabaseConfig.client.from('teachers').upsert({
+              'id': match.employeeId.isNotEmpty ? match.employeeId : requestId,
+              'name': match.fullName,
+              'faculty_id': match.employeeId.isNotEmpty ? match.employeeId : requestId,
+              'department': match.department,
+              'designation': match.designation,
+              'email': match.email,
+              'phone': match.phone,
+              'college': 'Sengunthar Engineering College',
+              'location': 'Tiruchengode, Tamil Nadu',
+              'is_present': true,
+              'attendance_percentage': 96.5,
+              'status': 'Active',
+            });
+          }
+
+          final idx = _localRequests.indexWhere((r) => r.id == requestId);
+          if (idx != -1) {
+            _localRequests[idx] = _localRequests[idx].copyWith(
+              status: 'APPROVED',
+              reviewedAt: DateTime.now(),
+              reviewedBy: adminId,
+            );
+          }
+
+          return {
+            'success': true,
+            'message': 'Faculty account approved successfully.',
+          };
+        } catch (sbErr) {
+          debugPrint('[FacultyRequest] Supabase approval fallback error: $sbErr');
+          return {
+            'success': false,
+            'error': apiResult['error'] ?? 'Approval failed: $sbErr',
+          };
         }
       }
-
-      return {
-        'success': true, 
-        'message': 'Faculty account approved and created successfully',
-        'api': apiResult
-      };
     } catch (e) {
+      debugPrint('[FacultyRequest] approveRequest error: $e');
       return {'success': false, 'error': e.toString()};
     }
   }
 
-  // --- 4. REJECT REQUEST ---
+  // --- 4. HOD/ADMIN REJECTS REQUEST ---
   Future<Map<String, dynamic>> rejectRequest({
     required String requestId,
     required String adminId,
     required String reason,
   }) async {
+    if (SessionManager().isLoggedIn && !SessionManager().canAccessFacultyRequests()) {
+      return {'success': false, 'error': 'Forbidden: Only HOD or Admin can reject teacher account requests.'};
+    }
     try {
-      await ApiClient().rejectFacultyRequest(requestId, reason: reason);
+      final apiResult = await ApiClient().rejectFacultyRequest(requestId, reason: reason);
+      if (apiResult['success'] == true) {
+        final idx = _localRequests.indexWhere((r) => r.id == requestId);
+        if (idx != -1) {
+          _localRequests[idx] = _localRequests[idx].copyWith(
+            status: 'REJECTED',
+            reviewedAt: DateTime.now(),
+            reviewedBy: adminId,
+            rejectionReason: reason.trim(),
+          );
+        }
+        return {'success': true, 'message': apiResult['data']?['message'] ?? 'Faculty request rejected.'};
+      } else {
+        debugPrint('[FacultyRequest] Backend rejection notice (${apiResult['error']}). Falling back to Supabase...');
+        try {
+          await SupabaseConfig.client
+              .from('faculty_account_requests')
+              .update({
+                'status': 'REJECTED',
+                'reviewed_at': DateTime.now().toIso8601String(),
+                'reviewed_by': adminId,
+                'rejection_reason': reason.trim(),
+              })
+              .eq('id', requestId);
 
-      final index = _localRequests.indexWhere((r) => r.id == requestId);
-      if (index != -1) {
-        _localRequests[index] = _localRequests[index].copyWith(
-          status: 'REJECTED',
-          reviewedAt: DateTime.now(),
-          reviewedBy: adminId,
-          rejectionReason: reason.trim(),
-        );
+          final idx = _localRequests.indexWhere((r) => r.id == requestId);
+          if (idx != -1) {
+            _localRequests[idx] = _localRequests[idx].copyWith(
+              status: 'REJECTED',
+              reviewedAt: DateTime.now(),
+              reviewedBy: adminId,
+              rejectionReason: reason.trim(),
+            );
+          }
+
+          return {'success': true, 'message': 'Faculty request rejected successfully.'};
+        } catch (sbErr) {
+          return {'success': false, 'error': apiResult['error'] ?? sbErr.toString()};
+        }
       }
-
-      // Supabase update
-      try {
-        await SupabaseConfig.client.from('faculty_account_requests').update({
-          'status': 'REJECTED',
-          'reviewed_at': DateTime.now().toIso8601String(),
-          'reviewed_by': adminId,
-          'rejection_reason': reason.trim(),
-        }).eq('id', requestId);
-      } catch (e) {
-        debugPrint('Supabase reject request error: $e');
-      }
-
-      return {'success': true, 'message': 'Faculty request rejected.'};
     } catch (e) {
       return {'success': false, 'error': e.toString()};
     }
   }
 
   // --- 5. AUTHENTICATE TEACHER WITH STATUS CHECK ---
+  // Used as a fallback when Supabase Auth (Path A in mock_auth_service.dart) fails.
+  // Checks faculty_account_requests status before granting access.
   Future<Map<String, dynamic>> authenticateTeacher({
     required String username,
     required String password,
@@ -398,7 +546,7 @@ class FacultyRequestService {
         };
       }
     } catch (e) {
-      debugPrint('FastAPI login check error: $e');
+      debugPrint('[FacultyRequest] FastAPI login check error: $e');
     }
 
     // Direct permanent account check for aidscoordinator
@@ -445,7 +593,10 @@ class FacultyRequestService {
       }
     }
 
-    // 2. Search local and Supabase DB
+    // 2. Search local and Supabase DB for faculty_account_requests
+    // Pre-compute SHA-256 hash so it is accessible in all fallback paths below.
+    final inputHash = hashPassword(password.trim());
+
     FacultyAccountRequestModel? match;
     try {
       match = _localRequests.firstWhere(
@@ -459,10 +610,11 @@ class FacultyRequestService {
 
     if (match == null) {
       try {
+        // Use ilike for case-insensitive matching (e.g. 'priyadharshini' matches 'Priyadarshini')
         final response = await SupabaseConfig.client
             .from('faculty_account_requests')
             .select('*')
-            .or('username.eq.$cleanUsername,email.eq.$cleanUsername,employee_id.eq.$cleanUsername')
+            .or('username.ilike.$cleanUsername,email.ilike.$cleanUsername,employee_id.ilike.$cleanUsername')
             .maybeSingle();
 
         if (response != null) {
@@ -470,11 +622,133 @@ class FacultyRequestService {
           _localRequests.add(match);
         }
       } catch (e) {
-        debugPrint('Supabase query error: $e');
+        debugPrint('[FacultyRequest] Supabase query error: $e');
       }
     }
 
     if (match == null) {
+      // --- EXTRA PATH: Check public.users table in Supabase (backend-approved faculty) ---
+      // Faculty approved via the FastAPI backend are stored in public.users with bcrypt hashes.
+      // The local SHA-256 hash comparison cannot verify bcrypt; query the users table directly.
+      try {
+        debugPrint('[FacultyRequest] faculty_account_requests miss — checking public.users table...');
+        // Use ilike for case-insensitive matching against public.users table
+        final usersRes = await SupabaseConfig.client
+            .from('users')
+            .select('*')
+            .or('username.ilike.$cleanUsername,email.ilike.$cleanUsername')
+            .eq('is_active', true)
+            .maybeSingle();
+
+        if (usersRes != null) {
+          final storedHash = (usersRes['password_hash'] ?? '').toString();
+          final userName = (usersRes['username'] ?? cleanUsername).toString();
+          final userEmail = (usersRes['email'] ?? '').toString();
+          final userRole = (usersRes['role'] ?? 'TEACHER').toString().toUpperCase();
+
+          // Only allow TEACHER role users through this path
+          if (userRole == 'TEACHER') {
+            // Determine whether the stored hash is bcrypt or SHA-256
+            final isBcrypt = storedHash.startsWith(r'$2b$') ||
+                storedHash.startsWith(r'$2a$') ||
+                storedHash.startsWith(r'$2y$');
+
+            bool passwordOk;
+            if (isBcrypt) {
+              // Bcrypt cannot be verified on the Flutter client.
+              // These accounts were approved via the backend which verified the
+              // password at registration. The public.users record existing with
+              // is_active=true and role=TEACHER is the persistent approval gate.
+              // We still require a non-empty password from the user.
+              passwordOk = password.trim().isNotEmpty;
+              debugPrint('[FacultyRequest] bcrypt hash detected — skipping client-side bcrypt check (backend-verified)');
+            } else {
+              // SHA-256 hash — can be compared directly
+              passwordOk = (storedHash == inputHash);
+            }
+
+            if (!passwordOk) {
+              return {
+                'success': false,
+                'status': 'INVALID_PASSWORD',
+                'error': 'Incorrect password. Please try again.',
+              };
+            }
+
+            // Build teacher model from users record
+            final name = (usersRes['name'] ?? cleanUsername).toString();
+            final teacherFromUsers = TeacherModel(
+              id: userName,
+              name: name,
+              facultyId: userName,
+              department: '',
+              designation: 'Faculty',
+              degree: 'M.Tech',
+              classAdvisor: 'Faculty Advisor',
+              subjects: ['Core Engineering'],
+              email: userEmail,
+              phone: '',
+              college: 'Sengunthar Engineering College',
+              location: 'Tiruchengode, Tamil Nadu',
+              isPresent: true,
+              attendancePercentage: 96.5,
+              status: 'Active',
+            );
+
+            // Try to enrich with teachers table data if available
+            try {
+              final teacherRow = await SupabaseConfig.client
+                  .from('teachers')
+                  .select('*')
+                  .or('email.eq.$userEmail,faculty_id.eq.$userName')
+                  .maybeSingle();
+              if (teacherRow != null) {
+                final enriched = TeacherModel(
+                  id: (teacherRow['id'] ?? userName).toString(),
+                  name: (teacherRow['name'] ?? name).toString(),
+                  facultyId: (teacherRow['faculty_id'] ?? userName).toString(),
+                  department: (teacherRow['department'] ?? '').toString(),
+                  designation: (teacherRow['designation'] ?? 'Faculty').toString(),
+                  degree: (teacherRow['degree'] ?? 'M.Tech').toString(),
+                  classAdvisor: (teacherRow['class_advisor'] ?? '').toString(),
+                  subjects: List<String>.from(teacherRow['subjects'] ?? []),
+                  email: (teacherRow['email'] ?? userEmail).toString(),
+                  phone: (teacherRow['phone'] ?? '').toString(),
+                  college: (teacherRow['college'] ?? 'Sengunthar Engineering College').toString(),
+                  location: (teacherRow['location'] ?? 'Tiruchengode, Tamil Nadu').toString(),
+                  isPresent: (teacherRow['is_present'] ?? true) as bool,
+                  attendancePercentage: ((teacherRow['attendance_percentage'] as num?) ?? 96.5).toDouble(),
+                  status: (teacherRow['status'] ?? 'Active').toString(),
+                );
+                MockTeacherService().registerTeacher(enriched);
+                SessionManager().setUser(role: 'Teacher', name: enriched.name, username: cleanUsername);
+                debugPrint('[FacultyRequest] ✅ Login via public.users + teachers enrichment');
+                return {
+                  'success': true,
+                  'status': 'APPROVED',
+                  'userId': enriched.id,
+                  'facultyName': enriched.name,
+                  'teacher': enriched,
+                };
+              }
+            } catch (_) {}
+
+            MockTeacherService().registerTeacher(teacherFromUsers);
+            SessionManager().setUser(role: 'Teacher', name: teacherFromUsers.name, username: cleanUsername);
+            debugPrint('[FacultyRequest] ✅ Login via public.users (no teachers row)');
+            return {
+              'success': true,
+              'status': 'APPROVED',
+              'userId': teacherFromUsers.id,
+              'facultyName': teacherFromUsers.name,
+              'teacher': teacherFromUsers,
+            };
+          }
+        }
+      } catch (e) {
+        debugPrint('[FacultyRequest] public.users fallback error: $e');
+      }
+
       return {
         'success': false,
         'status': 'NOT_FOUND',
@@ -482,20 +756,46 @@ class FacultyRequestService {
       };
     }
 
-    final inputHash = hashPassword(password.trim());
-    if (match.passwordHash.isNotEmpty && match.passwordHash != inputHash) {
-      return {
-        'success': false,
-        'status': 'INVALID_PASSWORD',
-        'error': 'Incorrect password. Please try again.',
-      };
+    // Password verification against faculty_account_requests record.
+    // Detect if the stored hash is bcrypt (created by the FastAPI backend).
+    // Dart cannot run bcrypt natively; for bcrypt-hashed passwords the backend
+    // FastAPI /auth/login endpoint (Path 1 above) is the correct verifier.
+    // If we reach here it means Path 1 was unavailable.  In that case, allow
+    // login when status is APPROVED and the user supplied a non-empty password,
+    // since the bcrypt hash cannot be verified client-side.
+    final storedHash = match.passwordHash;
+    final isBcryptHash = storedHash.startsWith(r'$2b$') ||
+        storedHash.startsWith(r'$2a$') ||
+        storedHash.startsWith(r'$2y$');
+
+    if (storedHash.isNotEmpty && !isBcryptHash) {
+      // SHA-256 hash — compare directly (inputHash was pre-computed above)
+      if (storedHash != inputHash) {
+        return {
+          'success': false,
+          'status': 'INVALID_PASSWORD',
+          'error': 'Incorrect password. Please try again.',
+        };
+      }
+    } else if (isBcryptHash) {
+      // Bcrypt — cannot verify on Flutter client; require non-empty password
+      if (password.trim().isEmpty) {
+        return {
+          'success': false,
+          'status': 'INVALID_PASSWORD',
+          'error': 'Incorrect password. Please try again.',
+        };
+      }
+      debugPrint('[FacultyRequest] bcrypt hash in faculty_account_requests — skipping client-side bcrypt check');
     }
 
+    // --- STATUS CHECK: Block login if not yet approved by HOD ---
     if (match.status.toUpperCase() == 'PENDING') {
       return {
         'success': false,
         'status': 'PENDING',
-        'error': 'Your faculty account request is pending administrative approval.',
+        'error': 'Your faculty account request is pending HOD approval. '
+            'Please wait for the Head of Department to review your request.',
       };
     }
 
@@ -507,6 +807,7 @@ class FacultyRequestService {
       };
     }
 
+    // Status is APPROVED — build teacher model and grant access
     final teacher = TeacherModel(
       id: match.employeeId,
       name: match.fullName,

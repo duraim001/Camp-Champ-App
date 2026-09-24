@@ -9,11 +9,45 @@ class ApiClient {
   ApiClient._internal();
 
   // Change this to your machine's local IP or backend URL if testing on physical mobile device
-  static String baseUrl = kIsWeb
+  static String _activeBaseUrl = kIsWeb
       ? 'http://localhost:8000'
       : (defaultTargetPlatform == TargetPlatform.android
-          ? 'http://127.0.0.1:8000'
+          ? 'http://192.168.137.1:8000'
           : 'http://localhost:8000');
+
+  static String get baseUrl => _activeBaseUrl;
+
+  static List<String> get _candidateUrls {
+    final list = <String>[];
+    void add(String u) {
+      if (!list.contains(u)) list.add(u);
+    }
+
+    if (kIsWeb) {
+      add('http://localhost:8000');
+      add('http://127.0.0.1:8000');
+      return list;
+    }
+
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      // 1. ADB reverse / local loopback (instant when USB/adb reverse is active)
+      add('http://127.0.0.1:8000');
+      // 2. Mobile Hotspot IP (Phone connected to PC hotspot)
+      add('http://192.168.137.1:8000');
+      // 3. Android Emulator loopback
+      add('http://10.0.2.2:8000');
+      // 4. Local network IPs
+      add('http://10.253.122.233:8000');
+      add('http://192.168.254.15:8000');
+
+      if (_activeBaseUrl.isNotEmpty && list.contains(_activeBaseUrl)) {
+        list.remove(_activeBaseUrl);
+        list.insert(0, _activeBaseUrl);
+      }
+      return list;
+    }
+    return [_activeBaseUrl, 'http://localhost:8000', 'http://127.0.0.1:8000'];
+  }
 
   String? _authToken;
 
@@ -35,18 +69,51 @@ class ApiClient {
     return headers;
   }
 
+  Future<http.Response> _postWithFallback(String path, {Object? body, bool requiresAuth = false, Duration? timeout}) async {
+    final t = timeout ?? const Duration(milliseconds: 2500);
+    final headers = _headers(requiresAuth: requiresAuth);
+
+    for (var candidate in _candidateUrls) {
+      try {
+        final url = Uri.parse('$candidate$path');
+        final response = await http.post(url, headers: headers, body: body).timeout(t);
+        _activeBaseUrl = candidate;
+        return response;
+      } catch (e) {
+        debugPrint('[ApiClient] _postWithFallback failed on $candidate$path: $e');
+      }
+    }
+    throw Exception('Unable to reach backend server on any candidate URL.');
+  }
+
+  Future<http.Response> _getWithFallback(String path, {bool requiresAuth = true, Duration? timeout}) async {
+    final t = timeout ?? const Duration(milliseconds: 2500);
+    final headers = _headers(requiresAuth: requiresAuth);
+
+    for (var candidate in _candidateUrls) {
+      try {
+        final url = Uri.parse('$candidate$path');
+        final response = await http.get(url, headers: headers).timeout(t);
+        _activeBaseUrl = candidate;
+        return response;
+      } catch (e) {
+        debugPrint('[ApiClient] _getWithFallback failed on $candidate$path: $e');
+      }
+    }
+    throw Exception('Unable to reach backend server on any candidate URL.');
+  }
+
   // --- AUTHENTICATION ---
   Future<Map<String, dynamic>> login({
     required String username,
     required String password,
   }) async {
     try {
-      final url = Uri.parse('$baseUrl/auth/login');
-      final response = await http.post(
-        url,
-        headers: _headers(requiresAuth: false),
+      final response = await _postWithFallback(
+        '/auth/login',
+        requiresAuth: false,
         body: jsonEncode({'username': username, 'password': password}),
-      ).timeout(const Duration(seconds: 5));
+      );
 
       final data = jsonDecode(response.body);
       if (response.statusCode == 200 && data['token'] != null) {
@@ -77,10 +144,9 @@ class ApiClient {
     required String password,
   }) async {
     try {
-      final url = Uri.parse('$baseUrl/auth/register-faculty');
-      final response = await http.post(
-        url,
-        headers: _headers(requiresAuth: false),
+      final response = await _postWithFallback(
+        '/auth/register-faculty',
+        requiresAuth: false,
         body: jsonEncode({
           'full_name': fullName,
           'email': email,
@@ -92,27 +158,23 @@ class ApiClient {
           'username': username,
           'password': password,
         }),
-      ).timeout(const Duration(seconds: 5));
+      );
 
       final data = jsonDecode(response.body);
-      if (response.statusCode == 200) {
+      if (response.statusCode == 200 && data['success'] == true) {
         return {'success': true, 'data': data};
       } else {
-        return {'success': false, 'error': data['detail'] ?? 'Registration failed.'};
+        return {'success': false, 'error': data['detail'] ?? data['message'] ?? 'Registration failed.'};
       }
     } catch (e) {
       debugPrint('ApiClient registerFaculty error: $e');
-      return {'success': false, 'error': e.toString()};
+      return {'success': false, 'error': 'Failed to connect to backend: $e'};
     }
   }
 
   Future<Map<String, dynamic>> getMe() async {
     try {
-      final url = Uri.parse('$baseUrl/auth/me');
-      final response = await http.get(
-        url,
-        headers: _headers(requiresAuth: true),
-      ).timeout(const Duration(seconds: 5));
+      final response = await _getWithFallback('/auth/me', requiresAuth: true);
 
       if (response.statusCode == 200) {
         return {'success': true, 'user': jsonDecode(response.body)};
@@ -128,15 +190,11 @@ class ApiClient {
   // --- FACULTY ACCOUNT REQUESTS (ADMIN) ---
   Future<List<dynamic>?> getFacultyRequests({String? statusFilter}) async {
     try {
-      var uri = '$baseUrl/admin/faculty-requests';
+      var path = '/admin/faculty-requests';
       if (statusFilter != null && statusFilter.isNotEmpty && statusFilter != 'ALL') {
-        uri += '?status_filter=$statusFilter';
+        path += '?status_filter=$statusFilter';
       }
-      final url = Uri.parse(uri);
-      final response = await http.get(
-        url,
-        headers: _headers(requiresAuth: true),
-      ).timeout(const Duration(milliseconds: 1500));
+      final response = await _getWithFallback(path, requiresAuth: true);
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body) as List<dynamic>;
@@ -150,11 +208,7 @@ class ApiClient {
 
   Future<Map<String, dynamic>> approveFacultyRequest(String requestId) async {
     try {
-      final url = Uri.parse('$baseUrl/admin/faculty-requests/$requestId/approve');
-      final response = await http.post(
-        url,
-        headers: _headers(requiresAuth: true),
-      ).timeout(const Duration(milliseconds: 1500));
+      final response = await _postWithFallback('/admin/faculty-requests/$requestId/approve', requiresAuth: true);
 
       final data = jsonDecode(response.body);
       if (response.statusCode == 200) {
@@ -170,12 +224,11 @@ class ApiClient {
 
   Future<Map<String, dynamic>> rejectFacultyRequest(String requestId, {String? reason}) async {
     try {
-      final url = Uri.parse('$baseUrl/admin/faculty-requests/$requestId/reject');
-      final response = await http.post(
-        url,
-        headers: _headers(requiresAuth: true),
+      final response = await _postWithFallback(
+        '/admin/faculty-requests/$requestId/reject',
+        requiresAuth: true,
         body: jsonEncode({'reason': reason ?? 'Application rejected.'}),
-      ).timeout(const Duration(milliseconds: 1500));
+      );
 
       final data = jsonDecode(response.body);
       if (response.statusCode == 200) {

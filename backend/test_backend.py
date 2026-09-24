@@ -45,7 +45,16 @@ def test_full_faculty_persistence_flow():
     req_data = res.json()
     assert req_data["success"] is True
     request_id = req_data["request_id"]
+    assert request_id.startswith("FAC-"), f"Expected FAC- ID but got {request_id}"
     print(f"[PASS] Faculty request submitted with ID: {request_id}")
+
+    # Verify Duplicate Protection (Re-submitting returns same request ID)
+    res_dup = client.post("/auth/register-faculty", json=reg_payload)
+    assert res_dup.status_code == 200
+    dup_data = res_dup.json()
+    assert dup_data["success"] is True
+    assert dup_data["request_id"] == request_id
+    print(f"[PASS] Duplicate protection verified — same request ID {request_id} returned on re-submit")
 
     print("\n--- 2. Testing Admin Login ---")
     admin_login_res = client.post("/auth/login", json={"username": "admin", "password": "admin123"})
@@ -108,10 +117,36 @@ def test_full_faculty_persistence_flow():
     assert me_data["name"] == "Dr. Test Faculty One"
     assert me_data["designation"] == "Assistant Professor"
     assert me_data["degree"] == "M.Tech"
-    print(f"[PASS] /auth/me returned: {me_data['name']} ({me_data['degree']}, {me_data['designation']})")
+    print("\n--- 9. Verifying Normal Teacher receives 403 Forbidden on Requests Endpoints ---")
+    forbidden_get_res = client.get("/admin/faculty-requests", headers={"Authorization": f"Bearer {teacher_token}"})
+    assert forbidden_get_res.status_code == 403, f"Expected 403 but got {forbidden_get_res.status_code}: {forbidden_get_res.text}"
+    print("[PASS] Normal teacher blocked from GET /admin/faculty-requests with 403 Forbidden")
+
+    forbidden_alias_res = client.get("/admin/teacher-requests", headers={"Authorization": f"Bearer {teacher_token}"})
+    assert forbidden_alias_res.status_code == 403, f"Expected 403 but got {forbidden_alias_res.status_code}: {forbidden_alias_res.text}"
+    print("[PASS] Normal teacher blocked from GET /admin/teacher-requests with 403 Forbidden")
+
+    forbidden_approve_res = client.post(f"/admin/faculty-requests/{request_id}/approve", headers={"Authorization": f"Bearer {teacher_token}"})
+    assert forbidden_approve_res.status_code == 403, f"Expected 403 but got {forbidden_approve_res.status_code}"
+    print("[PASS] Normal teacher blocked from approve with 403 Forbidden")
+
+    print("\n--- 10. Verifying HOD Login & Access to Requests ---")
+    hod_login_res = client.post("/auth/login", json={
+        "username": "santhipriyahod@gmail.com",
+        "password": "aidshodadmin"
+    })
+    assert hod_login_res.status_code == 200, f"HOD login failed: {hod_login_res.text}"
+    hod_token = hod_login_res.json()["token"]
+    assert hod_login_res.json()["user"]["role"] == "HOD"
+    hod_headers = {"Authorization": f"Bearer {hod_token}"}
+    print("[PASS] HOD logged in successfully with role HOD")
+
+    hod_reqs_res = client.get("/admin/faculty-requests", headers=hod_headers)
+    assert hod_reqs_res.status_code == 200, f"HOD request fetch failed: {hod_reqs_res.text}"
+    print("[PASS] HOD successfully fetched department faculty requests with 200 OK")
 
     print("\n==========================================")
-    print("ALL BACKEND PERSISTENCE TESTS PASSED!")
+    print("ALL BACKEND PERSISTENCE & ROLE RESTRICTION TESTS PASSED!")
     print("==========================================")
 
 if __name__ == "__main__":

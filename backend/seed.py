@@ -106,7 +106,64 @@ def init_db():
             coord_teacher.department_id = aids_dept.id if aids_dept else None
             coord_teacher.status = "Active"
 
-        # 4. Check if students need to be imported
+        # 4. Seed Permanent AI&DS HOD Account
+        hod_user = db.query(User).filter(
+            (User.username == "santhipriya") | 
+            (User.username == "santhipriyahod@gmail.com") |
+            (User.email == "santhipriyahod@gmail.com")
+        ).first()
+        if not hod_user:
+            hod_user = User(
+                username="santhipriyahod@gmail.com",
+                password_hash=hash_password("aidshodadmin"),
+                name="Mrs. Santhipriya S M.E.",
+                email="santhipriyahod@gmail.com",
+                role="HOD",
+                department_id=aids_dept.id if aids_dept else None,
+                is_active=True
+            )
+            db.add(hod_user)
+            db.flush()
+        else:
+            hod_user.name = "Mrs. Santhipriya S M.E."
+            hod_user.password_hash = hash_password("aidshodadmin")
+            hod_user.role = "HOD"
+            hod_user.department_id = aids_dept.id if aids_dept else None
+            hod_user.is_active = True
+            db.flush()
+
+        hod_teacher = db.query(Teacher).filter(
+            (Teacher.user_id == hod_user.id) | (Teacher.employee_id == "SEC-AIDS-HOD")
+        ).first()
+        if not hod_teacher:
+            hod_teacher = Teacher(
+                user_id=hod_user.id,
+                employee_id="SEC-AIDS-HOD",
+                name="Mrs. Santhipriya S M.E.",
+                email="santhipriyahod@gmail.com",
+                phone="+91 90000 00001",
+                designation="Head of Department (HOD)",
+                degree="M.E.",
+                department_id=aids_dept.id if aids_dept else None,
+                college="Sengunthar Engineering College",
+                location="Tiruchengode, Tamil Nadu",
+                class_advisor="AI&DS HOD",
+                is_present=True,
+                attendance_percentage=100.0,
+                status="Active"
+            )
+            db.add(hod_teacher)
+        else:
+            hod_teacher.user_id = hod_user.id
+            hod_teacher.employee_id = "SEC-AIDS-HOD"
+            hod_teacher.name = "Mrs. Santhipriya S M.E."
+            hod_teacher.email = "santhipriyahod@gmail.com"
+            hod_teacher.designation = "Head of Department (HOD)"
+            hod_teacher.degree = "M.E."
+            hod_teacher.department_id = aids_dept.id if aids_dept else None
+            hod_teacher.status = "Active"
+
+        # 5. Check if students need to be imported
         from models.student import Student
         student_count = db.query(Student).count()
         if student_count == 0:

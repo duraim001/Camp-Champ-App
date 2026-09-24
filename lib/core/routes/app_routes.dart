@@ -62,7 +62,7 @@ abstract class AppRoutes {
         }
         break;
       case adminFacultyRequests:
-        if (!SessionManager().canAccessAdminRoutes()) {
+        if (!SessionManager().canAccessFacultyRequests()) {
           page = const AccessDeniedScreen();
         } else {
           page = const FacultyRequestsScreen();
